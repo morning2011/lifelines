@@ -11,6 +11,8 @@ from lifelines.utils import (
     _preprocess_inputs,
     _additive_estimate,
     _to_1d_array,
+    _weighted_greenwood_variance,
+    _is_degenerate_tail,
     inv_normal_cdf,
     median_survival_times,
     qth_survival_time,
@@ -520,24 +522,59 @@ class KaplanMeierFitter(NonParametricUnivariateFitter):
         # See https://www.math.wustl.edu/%7Esawyer/handouts/greenwood.pdf
         z = inv_normal_cdf(1 - alpha / 2)
         df = pd.DataFrame(index=self.timeline)
-        v = np.log(estimate_.values)
 
         if ci_labels is None:
             ci_labels = ["%s_lower_%g" % (self._label, 1 - alpha), "%s_upper_%g" % (self._label, 1 - alpha)]
         assert len(ci_labels) == 2, "ci_labels should be a length 2 array."
 
-        df[ci_labels[0]] = np.exp(-np.exp(np.log(-v) - z * np.sqrt(cumulative_sq_.values[:, None]) / v))
-        df[ci_labels[1]] = np.exp(-np.exp(np.log(-v) + z * np.sqrt(cumulative_sq_.values[:, None]) / v))
-        return df.fillna(1.0)
+        s = np.asarray(estimate_.values, dtype=float).reshape(-1)
+        v = np.log(np.clip(s, 1e-300, 1.0))
+        sqrt_cumulative_sq = np.sqrt(np.maximum(np.asarray(cumulative_sq_.values, dtype=float).reshape(-1), 0.0))
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_minus_log_s = np.log(-v)
+            # Signed half-width on the log(-log S) scale; v < 0 for 0 < S < 1.
+            half_width = z * sqrt_cumulative_sq / v
+            lower = np.exp(-np.exp(log_minus_log_s - half_width))
+            upper = np.exp(-np.exp(log_minus_log_s + half_width))
+
+        # Boundary rows must be degenerate rather than NaN (which used to be
+        # filled with 1.0 and produced zero-width intervals stuck at 1):
+        # S == 1 before any event -> [1, 1]; S == 0 after all events -> [0, 0].
+        at_one = s >= 1.0
+        at_zero = s <= 0.0
+        lower = np.where(at_one, 1.0, lower)
+        upper = np.where(at_one, 1.0, upper)
+        lower = np.where(at_zero, 0.0, lower)
+        upper = np.where(at_zero, 0.0, upper)
+        lower = np.nan_to_num(lower, nan=1.0, posinf=0.0, neginf=0.0)
+        upper = np.nan_to_num(upper, nan=1.0, posinf=0.0, neginf=0.0)
+
+        df[ci_labels[0]] = np.clip(lower, 0.0, 1.0)
+        df[ci_labels[1]] = np.clip(upper, 0.0, 1.0)
+        return df
 
     def _additive_f(self, population, deaths):
         np.seterr(invalid="ignore", divide="ignore")
-        return np.log(population - deaths) - np.log(population)
+        log_increment = np.log(population - deaths) - np.log(population)
+        # At a terminal row where all weighted subjects have events, the
+        # product-limit factor is exactly zero. With fractional weights the
+        # aggregated n - d can retain an ULP-scale residual; recognize the
+        # degeneracy so the tail reaches exactly zero (and stays invariant
+        # under global weight rescaling) instead of a ~1e-16 pseudo-survival.
+        if _is_degenerate_tail(population, deaths).any():
+            degenerate = pd.Series(_is_degenerate_tail(population, deaths), index=getattr(population, "index", None))
+            log_increment = log_increment.mask(degenerate, -np.inf)
+        return log_increment
 
     def _additive_var(self, population, deaths):
-        np.seterr(divide="ignore")
-        population = population.astype("uint64")
-        return (deaths / (population * (population - deaths))).replace([np.inf], 0)
+        # Weighted Greenwood increment. Do NOT cast ``population`` to an integer
+        # dtype: with fractional frequency weights that truncated the risk set
+        # (even to zero), corrupted the cumulative variance and collapsed the
+        # confidence intervals to zero width. The float formula is exact for
+        # integer weights expanded into replicated observations and scales as
+        # 1/c when all weights are multiplied by c.
+        return pd.Series(_weighted_greenwood_variance(population, deaths), index=population.index)
 
     def plot_cumulative_hazard(self, **kwargs):
         raise NotImplementedError(

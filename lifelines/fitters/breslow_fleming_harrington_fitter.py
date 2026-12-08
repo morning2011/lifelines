@@ -79,6 +79,7 @@ class BreslowFlemingHarringtonFitter(NonParametricUnivariateFitter):
             label=self._label,
             entry=entry,
             ci_labels=ci_labels,
+            weights=weights,
         )
         self.durations, self.event_observed, self.timeline, self.entry, self.event_table, self.weights = (
             naf.durations,
@@ -90,11 +91,35 @@ class BreslowFlemingHarringtonFitter(NonParametricUnivariateFitter):
         )
 
         # estimation
+        self.cumulative_hazard_ = naf.cumulative_hazard_
         self.survival_function_ = np.exp(-naf.cumulative_hazard_)
-        self.confidence_interval_ = np.exp(-naf.confidence_interval_)
+
+        # The Nelson-Aalen interval is an interval for the cumulative hazard,
+        # ordered [H_lower, H_upper]. Exponentiating its negation reverses the
+        # order, so build the survival interval explicitly as
+        # [exp(-H_upper), exp(-H_lower)] while keeping the original labels.
+        hazard_ci = naf.confidence_interval_
+        ci_columns = list(hazard_ci.columns)
+        survival_lower = np.exp(-hazard_ci.iloc[:, 1].values.astype(float))
+        survival_upper = np.exp(-hazard_ci.iloc[:, 0].values.astype(float))
+        self.confidence_interval_ = pd.DataFrame(
+            np.column_stack([survival_lower, survival_upper]),
+            index=hazard_ci.index,
+            columns=ci_columns,
+        )
         self.confidence_interval_survival_function_ = self.confidence_interval_
-        self.confidence_interval_cumulative_density = 1 - self.confidence_interval_
-        self.confidence_interval_cumulative_density[:] = np.fliplr(self.confidence_interval_cumulative_density.values)
+
+        self.confidence_interval_cumulative_density_ = 1 - self.confidence_interval_
+        self.confidence_interval_cumulative_density_[:] = np.fliplr(
+            self.confidence_interval_cumulative_density_.values
+        )
+        # Backwards-compatible alias for the attribute name used historically.
+        self.confidence_interval_cumulative_density = self.confidence_interval_cumulative_density_
+
+        # Expose the underlying cumulative variance so that weight-rescaling
+        # checks (variance scales as 1/c) are observable on the BFH fitter too.
+        self._cumulative_sq = naf._cumulative_sq
+        self._cumulative_sq_ = naf._cumulative_sq
 
         # estimation methods
         self._estimation_method = "survival_function_"

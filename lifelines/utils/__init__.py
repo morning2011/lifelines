@@ -437,6 +437,131 @@ def group_survival_table_from_events(
     )
 
 
+def _is_integer_count_array(array) -> bool:
+    """Return True if ``array`` holds finite, integral counts (an integer dtype
+    or float values that are all whole numbers). Used to decide whether the
+    legacy integer-indexed harmonic estimators can be used."""
+    arr = np.asarray(array)
+    if np.issubdtype(arr.dtype, np.integer):
+        return True
+    if not np.issubdtype(arr.dtype, np.floating):
+        return False
+    if arr.size == 0:
+        return True
+    return bool(np.all(np.isfinite(arr)) and np.all(arr == np.floor(arr)))
+
+
+def _weighted_greenwood_variance(population, deaths):
+    """Weighted Greenwood increment ``d / (n * (n - d))``.
+
+    With frequency weights, ``n`` and ``d`` are the weighted numbers at risk
+    and with an observed event at a time. The expression is homogeneous of
+    degree ``-1`` under a global rescaling of the weights: replacing
+    ``(n, d)`` by ``(c n, c d)`` divides the increment by ``c``, while the
+    ratio-based point estimates are unchanged. Non-finite results (which only
+    arise in degenerate ``n == d`` rows) are treated as zero accumulation,
+    matching the historical convention in the Kaplan-Meier variance code.
+
+    Floating-point aggregation of fractional weights can leave an ULP-scale
+    residual in ``n - d`` at a terminal row where every remaining subject has
+    an event (the Kaplan-Meier curve should reach exactly zero). Such
+    effectively-degenerate rows are recognized with a small relative
+    tolerance and contribute zero variance, preventing the denominator from
+    exploding by many orders of magnitude and corrupting weight-scaling
+    checks.
+    """
+    n = np.asarray(population, dtype=np.float64)
+    d = np.asarray(deaths, dtype=np.float64)
+    residual = n - d
+    degenerate = residual <= _WEIGHTED_DEGENERATE_REL_TOL * np.maximum(n, 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        variance_increment = d / (n * residual)
+    variance_increment = np.where(np.isfinite(variance_increment), variance_increment, 0.0)
+    return np.where(degenerate, 0.0, variance_increment)
+
+
+# Relative tolerance for recognizing the terminal ``d == n`` degeneracy with
+# floating-point frequency weights. It is far above the ULP-scale aggregation
+# noise (~1e-15 relative) and far below the 1e-9 accuracy required of the
+# weighted estimators.
+_WEIGHTED_DEGENERATE_REL_TOL = 1e-12
+
+
+def _is_degenerate_tail(population, deaths):
+    """Elementwise mask of rows where weighted deaths exhaust the risk set
+    (``d >= n`` up to floating-point aggregation noise)."""
+    n = np.asarray(population, dtype=np.float64)
+    d = np.asarray(deaths, dtype=np.float64)
+    return (n - d) <= _WEIGHTED_DEGENERATE_REL_TOL * np.maximum(n, 0.0)
+
+
+def _survival_table_from_events_fast(death_times, event_observed, weights, columns):
+    """NumPy-backed equivalent of :func:`survival_table_from_events` for the
+    common case where every subject enters at the same birth time
+    (``birth_times is None``) and no interval collapsing is requested.
+
+    The returned table is identical in index, columns, ordering and dtypes to
+    the pandas implementation (integer dtypes when all weights are integral,
+    float dtypes otherwise), but aggregation uses ``np.unique``/``bincount``
+    so that million-row inputs stay well within the fit budget. Weighted
+    aggregation is exact for integral weights below ``2**53``.
+    """
+    removed_col, observed_col, censored_col, entrance_col, at_risk_col = columns
+
+    times = np.asarray(death_times)
+    n = times.shape[0]
+    events = np.asarray(event_observed).reshape(n).astype(bool)
+
+    if weights is None:
+        w = np.ones(n, dtype=np.float64)
+    else:
+        weights_arr = np.asarray(weights, dtype=np.float64)
+        if weights_arr.ndim == 0:
+            w = np.full(n, float(weights_arr), dtype=np.float64)
+        else:
+            w = weights_arr.reshape(n)
+
+    # Same default birth time as the pandas path: min(0, earliest duration),
+    # shared by every subject. The pandas implementation builds the birth
+    # times with ``np.ones`` (float64), and the outer join promotes the index
+    # to float when the durations are integer; mirror that dtype promotion.
+    birth_time = min(0, np.min(times))
+    birth_value = np.array([float(birth_time)], dtype=np.float64)
+
+    combined_times = np.concatenate([times.astype(np.float64, copy=False), birth_value])
+    unique_times, inverse = np.unique(combined_times, return_inverse=True)
+    event_codes = inverse[:n]
+    birth_code = inverse[n]
+    n_unique = unique_times.shape[0]
+
+    removed = np.bincount(event_codes, weights=w, minlength=n_unique)
+    observed = np.bincount(event_codes, weights=w * events, minlength=n_unique)
+
+    entrance = np.zeros(n_unique, dtype=np.float64)
+    entrance[birth_code] = float(np.sum(w))
+
+    censored = removed - observed
+
+    # at_risk(t) = cumulative entrances up to t - cumulative removals before t
+    removed_cumsum = np.cumsum(removed)
+    at_risk = np.cumsum(entrance) - np.concatenate(([0.0], removed_cumsum[:-1]))
+
+    event_table = pd.DataFrame(
+        {
+            removed_col: removed,
+            observed_col: observed,
+            censored_col: censored,
+            entrance_col: entrance,
+            at_risk_col: at_risk,
+        },
+        index=pd.Index(unique_times, name="event_at"),
+    )
+
+    if _is_integer_count_array(w):
+        event_table = event_table.astype(np.int64)
+    return event_table
+
+
 def survival_table_from_events(
     death_times,
     event_observed,
@@ -508,6 +633,15 @@ def survival_table_from_events(
     """
     removed, observed, censored, entrance, at_risk = columns
     death_times = np.asarray(death_times)
+
+    # Fast NumPy path for the standard right-censored table with the default
+    # shared birth time. It preserves the exact table contract below while
+    # avoiding two full-size DataFrame/groupby passes on large inputs.
+    if birth_times is None and not collapse and intervals is None:
+        if weights is None:
+            weights = 1
+        return _survival_table_from_events_fast(death_times, event_observed, weights, columns)
+
     if birth_times is None:
         birth_times = min(0, death_times.min()) * np.ones(death_times.shape[0])
     else:
@@ -523,7 +657,9 @@ def survival_table_from_events(
     df[removed] = np.asarray(weights)
     df[observed] = np.asarray(weights) * (np.asarray(event_observed).astype(bool))
     death_table = df.groupby("event_at").sum()
-    death_table[censored] = (death_table[removed] - death_table[observed]).astype(int)
+    # Keep fractional (frequency) weights fractional here; the whole table is
+    # cast to integer dtypes at the end when all weights are integral.
+    death_table[censored] = death_table[removed] - death_table[observed]
 
     # deal with late births
     births = pd.DataFrame(birth_times, columns=["event_at"])
@@ -906,6 +1042,7 @@ def _preprocess_inputs(durations, event_observed, timeline, entry, weights):
     if weights is None:
         weights = np.ones_like(durations)
     weights = np.asarray(weights).reshape((n,))
+    check_nans_or_infs(weights)
 
     # set to all observed if event_observed is none
     if event_observed is None:

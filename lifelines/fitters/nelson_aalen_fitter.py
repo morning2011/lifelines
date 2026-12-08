@@ -15,6 +15,7 @@ from lifelines.utils import (
     CensoringType,
     coalesce,
     _to_1d_array,
+    _is_integer_count_array,
 )
 
 
@@ -120,6 +121,7 @@ class NelsonAalenFitter(UnivariateFitter):
             check_nans_or_infs(event_observed)
 
         if weights is not None:
+            weights = np.asarray(weights)
             if (weights.astype(int) != weights).any():
                 warnings.warn(
                     """It looks like your weights are not integers, possibly propensity scores then?
@@ -176,24 +178,49 @@ class NelsonAalenFitter(UnivariateFitter):
         return df
 
     def _variance_f_smooth(self, population, deaths):
-        cum_ = np.cumsum(1.0 / np.arange(1, np.max(population) + 1) ** 2)
-        return pd.Series(
-            cum_[population - 1] - np.where(population - deaths - 1 >= 0, cum_[population - deaths - 1], 0),
-            index=population.index,
-        )
+        if _is_integer_count_array(population) and _is_integer_count_array(deaths):
+            cum_ = np.cumsum(1.0 / np.arange(1, np.max(population) + 1) ** 2)
+            return pd.Series(
+                cum_[population - 1] - np.where(population - deaths - 1 >= 0, cum_[population - deaths - 1], 0),
+                index=population.index,
+            )
+        # Fractional frequency weights have no discrete ordering of tied
+        # events, so use the scale-homogeneous weighted Breslow increments
+        # (variance of d/n under the weighted counting-process convention).
+        return self._variance_f_discrete(population, deaths)
 
     def _variance_f_discrete(self, population, deaths):
-        return (1 - deaths / population) * (deaths / population) * (1.0 / population)
+        if isinstance(population, pd.Series):
+            population_f = population.astype(float)
+            deaths_f = deaths.astype(float) if isinstance(deaths, pd.Series) else np.asarray(deaths, dtype=float)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                variance = (1 - deaths_f / population_f) * (deaths_f / population_f) * (1.0 / population_f)
+            return variance.replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        population_f = np.asarray(population, dtype=np.float64)
+        deaths_f = np.asarray(deaths, dtype=np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            variance = (1 - deaths_f / population_f) * (deaths_f / population_f) * (1.0 / population_f)
+        return np.where(np.isfinite(variance), variance, 0.0)
 
     def _additive_f_smooth(self, population, deaths):
-        cum_ = np.cumsum(1.0 / np.arange(1, np.max(population) + 1))
-        return pd.Series(
-            cum_[population - 1] - np.where(population - deaths - 1 >= 0, cum_[population - deaths - 1], 0),
-            index=population.index,
-        )
+        if _is_integer_count_array(population) and _is_integer_count_array(deaths):
+            cum_ = np.cumsum(1.0 / np.arange(1, np.max(population) + 1))
+            return pd.Series(
+                cum_[population - 1] - np.where(population - deaths - 1 >= 0, cum_[population - deaths - 1], 0),
+                index=population.index,
+            )
+        # Fractional frequency weights: the weighted Nelson-Aalen increment is
+        # d/n (Breslow tie handling). It is invariant to a global rescaling of
+        # the weights, unlike the integer harmonic block sum above.
+        return self._additive_f_discrete(population, deaths)
 
     def _additive_f_discrete(self, population, deaths):
-        return (deaths / population).replace([np.inf], 0)
+        ratio = deaths / population
+        if isinstance(ratio, pd.Series):
+            return ratio.replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = deaths / population
+        return np.where(np.isfinite(ratio), ratio, 0.0)
 
     def smoothed_hazard_(self, bandwidth):
         """
