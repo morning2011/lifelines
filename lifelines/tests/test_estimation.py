@@ -5270,6 +5270,78 @@ class TestCoxTimeVaryingFitter:
         npt.assert_almost_equal(coefs_no_weights, coefs_double_weights, decimal=3)
         npt.assert_almost_equal(variance_no_weights, 2 * variance_double_weights, decimal=3)
 
+    def test_scaling_all_weights_leaves_baseline_cumulative_hazard_invariant(self, ctv, dfcv):
+        # the baseline cumulative hazard is a function of weight *ratios*, so a global
+        # rescaling of the weights must leave it (and the coefficients) unchanged.
+        rng = np.random.default_rng(0)
+        dfcv = dfcv.copy()
+        dfcv["weight"] = rng.uniform(0.5, 4.0, size=len(dfcv))
+
+        ctv.fit(dfcv, id_col="id", start_col="start", stop_col="stop", event_col="event", weights_col="weight")
+        baseline = ctv.baseline_cumulative_hazard_.values
+        coefs = ctv.params_.values
+
+        for scale in (10.0, 100.0, 1234.0):
+            scaled = dfcv.copy()
+            scaled["weight"] = scaled["weight"] * scale
+            ctv_scaled = CoxTimeVaryingFitter().fit(
+                scaled, id_col="id", start_col="start", stop_col="stop", event_col="event", weights_col="weight"
+            )
+            npt.assert_allclose(coefs, ctv_scaled.params_.values, rtol=1e-6, atol=1e-8)
+            scaled_baseline = ctv_scaled.baseline_cumulative_hazard_.values
+            relative = np.abs(baseline - scaled_baseline) / np.abs(baseline)
+            assert relative.max() < 1e-9
+
+    def test_integer_weights_are_equivalent_to_replicated_observations(self, ctv):
+        from lifelines.fitters.cox_time_varying_fitter import (
+            _PrecomputedEfronModel,
+            _efron_baseline_from_precomputed,
+            _efron_gradient_from_precomputed,
+        )
+
+        rng = np.random.default_rng(1)
+        n = 60
+        start = np.zeros(n)
+        stop = rng.integers(2, 8, size=n).astype(float)  # integer times -> many ties
+        events = rng.random(n) < 0.7
+        X = rng.normal(size=(n, 3))
+        weights = rng.integers(1, 5, size=n).astype(float)
+
+        weighted = _PrecomputedEfronModel(X, events, start, stop, weights)
+
+        replicated_index = np.repeat(np.arange(n), weights.astype(int))
+        replicated = _PrecomputedEfronModel(
+            X[replicated_index],
+            events[replicated_index],
+            start[replicated_index],
+            stop[replicated_index],
+            np.ones(replicated_index.size),
+        )
+
+        for beta in (np.zeros(3), rng.normal(size=3) * 0.4):
+            h_w, g_w, ll_w = _efron_gradient_from_precomputed(weighted, beta)
+            h_r, g_r, ll_r = _efron_gradient_from_precomputed(replicated, beta)
+            npt.assert_allclose(g_w, g_r, rtol=1e-10, atol=1e-10)
+            npt.assert_allclose(h_w, h_r, rtol=1e-10, atol=1e-10)
+            npt.assert_allclose(ll_w, ll_r, rtol=1e-10, atol=1e-10)
+
+            _, baseline_w = _efron_baseline_from_precomputed(weighted, beta)
+            _, baseline_r = _efron_baseline_from_precomputed(replicated, beta)
+            relative = np.abs(baseline_w - baseline_r) / np.maximum(np.abs(baseline_r), 1e-12)
+            assert relative.max() < 1e-9
+
+    def test_stratified_fit_reports_baseline_hazard_per_stratum(self, ctv, heart):
+        ctv.fit(heart, id_col="id", event_col="event", strata="transplant")
+        baseline = ctv.baseline_cumulative_hazard_
+        assert isinstance(baseline.columns, pd.MultiIndex)
+        assert set(baseline.columns.get_level_values(0)) == set(heart["transplant"].unique())
+        # each stratum's cumulative hazard is non-decreasing and independent of the
+        # others (missing times are forward-filled within the stratum only)
+        for column in baseline.columns:
+            values = baseline[column].dropna().values
+            assert np.all(np.diff(values) >= -1e-12)
+        assert list(ctv.baseline_survival_.columns) == list(baseline.columns)
+
     def test_ctv_fitter_will_give_the_same_results_as_static_cox_model(self, ctv, rossi):
 
         cph = CoxPHFitter()

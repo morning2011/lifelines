@@ -11,7 +11,6 @@ import pandas as pd
 from scipy import stats
 
 from numpy.linalg import norm, inv
-from numpy import sum as array_sum_to_scalar
 
 from scipy.linalg import solve as spsolve, LinAlgError
 
@@ -47,7 +46,277 @@ from lifelines import utils
 
 __all__ = ["CoxTimeVaryingFitter"]
 
-matrix_axis_0_sum_to_1d_array = lambda m: np.sum(m, 0)
+
+class _PrecomputedEfronModel:
+    """
+    Stratum-specific, beta-independent structure used by the fast (counting-process)
+    Efron implementation of :class:`CoxTimeVaryingFitter`.
+
+    Everything stored here depends only on the intervals, events and weights -- not on
+    the regression coefficients -- so it is computed once before the Newton-Raphson
+    iterations and reused at every iteration (and again when computing the baseline
+    hazard).
+
+    The risk set at death time ``t`` contains every interval with
+    ``start < t <= stop``.  Membership changes only at the distinct death times, so the
+    risk-set aggregates can be maintained with entry/exit bookkeeping and cumulative
+    sums instead of a full ``O(n * n_death_times)`` membership scan.
+    """
+
+    def __init__(self, X, events, start, stop, weights):
+        n, d = X.shape
+        self.X = X
+        self.weights = weights
+        self.d = d
+
+        death_times, death_inverse = np.unique(stop[events], return_inverse=True)
+        n_death_times = death_times.shape[0]
+        self.death_times = death_times
+        self.n_death_times = n_death_times
+
+        # First death time strictly greater than each row's start: an interval
+        # enters the risk set here, since membership requires start < t.  Rows
+        # whose start is >= every death time get index K and never enter a risk set.
+        self.entry_idx = np.searchsorted(death_times, start, side="right")
+
+        # First death time >= each row's stop.  If it equals the stop, the interval
+        # is still in that risk set (membership requires t <= stop) and leaves one
+        # position later; otherwise it leaves at this position.  Intervals whose
+        # stop is not a death time are therefore removed correctly as well.
+        stop_ge = np.searchsorted(death_times, stop, side="left")
+        exact_stop = (stop_ge < n_death_times) & (death_times[np.minimum(stop_ge, n_death_times - 1)] == stop)
+        self.leave_idx = stop_ge + exact_stop.astype(np.int64)
+
+        # Death rows and their per-death-time aggregates.  A stable sort by the
+        # death-time index makes the death rows of each distinct death time a
+        # contiguous block (the tie handling below relies on block contiguity).
+        self.death_mask = events
+        self.death_inverse = death_inverse
+        self.death_order = np.argsort(death_inverse, kind="stable")
+        self.death_weights = weights[self.death_mask][self.death_order]
+        self.death_X = X[self.death_mask][self.death_order]
+        # Number of death *rows* at each distinct death time (always >= 1).
+        self.tie_sizes = np.bincount(death_inverse, minlength=n_death_times).astype(np.int64)
+        # Starting position of each death time's block in the sorted death arrays.
+        self.tie_block_start = np.concatenate(([0], np.cumsum(self.tie_sizes[:-1])))
+        # Sum of the weights of the deaths at each death time.  For integer weights
+        # this equals the number of replicated deaths, i.e. the Efron event count.
+        self.death_weight_sum = np.bincount(death_inverse, weights=weights[self.death_mask], minlength=n_death_times)
+        # Weighted covariate sum of the deaths at each death time.
+        self.death_x_sum = np.zeros((n_death_times, d))
+        np.add.at(self.death_x_sum, death_inverse, (weights[self.death_mask, None] * X[self.death_mask]))
+
+        # Positions of the tied death times (more than one death row at that time).
+        self.tied_time_idx = np.flatnonzero(self.tie_sizes > 1)
+
+    def risk_set_sums(self, phi):
+        """
+        Given ``phi_i = w_i * exp(X_i . beta)`` for every interval, return the
+        risk-set aggregates ``(S0, S1, S2)`` evaluated at every distinct death time:
+
+            S0(t) = sum_{i in R(t)} phi_i
+            S1(t) = sum_{i in R(t)} phi_i X_i
+            S2(t) = sum_{i in R(t)} phi_i X_i X_i'
+
+        where ``R(t) = {i : start_i < t <= stop_i}``.
+
+        Membership only changes at death times.  Per-position entry/exit deltas are
+        accumulated with ``bincount`` (no large temporary 3-D array) and the risk sets
+        follow from a forward cumulative sum of the entry-minus-exit deltas.
+        """
+        X = self.X
+        K = self.n_death_times
+        d = self.d
+
+        entry_phi = np.zeros(K)
+        entry_phi_x = np.zeros((K, d))
+        entry_phi_xx = np.zeros((K, d, d))
+        exit_phi = np.zeros(K)
+        exit_phi_x = np.zeros((K, d))
+        exit_phi_xx = np.zeros((K, d, d))
+
+        # Rows with entry_idx = K never enter a risk set and are skipped.
+        entering = self.entry_idx < K
+        e_idx = self.entry_idx[entering]
+        phi_e = phi[entering]
+        phi_x_e = phi_e[:, None] * X[entering]
+        entry_phi += np.bincount(e_idx, weights=phi_e, minlength=K)
+        for j in range(d):
+            entry_phi_x[:, j] = np.bincount(e_idx, weights=phi_x_e[:, j], minlength=K)
+        for j in range(d):
+            for k in range(j, d):
+                vals = np.bincount(e_idx, weights=phi_x_e[:, j] * X[entering, k], minlength=K)
+                entry_phi_xx[:, j, k] = vals
+                entry_phi_xx[:, k, j] = vals
+
+        # Rows with leave_idx = K stay in the risk set through the last death time.
+        leaving = self.leave_idx < K
+        l_idx = self.leave_idx[leaving]
+        phi_l = phi[leaving]
+        phi_x_l = phi_l[:, None] * X[leaving]
+        exit_phi += np.bincount(l_idx, weights=phi_l, minlength=K)
+        for j in range(d):
+            exit_phi_x[:, j] = np.bincount(l_idx, weights=phi_x_l[:, j], minlength=K)
+        for j in range(d):
+            for k in range(j, d):
+                vals = np.bincount(l_idx, weights=phi_x_l[:, j] * X[leaving, k], minlength=K)
+                exit_phi_xx[:, j, k] = vals
+                exit_phi_xx[:, k, j] = vals
+
+        risk_phi = np.cumsum(entry_phi - exit_phi)
+        risk_phi_x = np.cumsum(entry_phi_x - exit_phi_x, axis=0)
+        risk_phi_xx = np.cumsum(entry_phi_xx - exit_phi_xx, axis=0)
+
+        return risk_phi, risk_phi_x, risk_phi_xx
+
+
+def _efron_gradient_from_precomputed(pre, beta):
+    """
+    Efron partial-likelihood gradient/hessian/log-likelihood for one stratum,
+    using the beta-independent structure in ``pre`` (a ``_PrecomputedEfronModel``).
+
+    Ties follow Efron's method.  For weighted data the Efron "number of events" at a
+    death time is the *sum of the death weights* (the replication / case-weight
+    convention), so an integer weight is exactly equivalent to repeating the
+    observation that many times.  When all weights are 1 this reduces term by term to
+    the ordinary unweighted Efron estimator.
+    """
+    X = pre.X
+    phi = pre.weights * np.exp(np.dot(X, beta))
+
+    risk_phi, risk_phi_x, risk_phi_xx = pre.risk_set_sums(phi)
+
+    d = pre.d
+    hessian = np.zeros((d, d))
+    gradient = np.zeros(d)
+    log_lik = 0.0
+
+    # phi-weighted covariates for the death rows, used for tie corrections.
+    # The death arrays are sorted by death time, so apply the same ordering here.
+    phi_death = phi[pre.death_mask][pre.death_order]
+    phi_x_death = phi_death[:, None] * pre.death_X
+
+    # ---- death times without ties (the common case): fully vectorized ----
+    # degenerate datasets can produce an empty risk set (risk_phi == 0); the Newton
+    # step machinery handles the resulting inf/nan, so silence the scalar warning.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        untied = pre.tie_sizes == 1
+        if untied.any():
+            denom_untied = 1.0 / risk_phi[untied]
+            summand = risk_phi_x[untied] * denom_untied[:, None]
+
+            # for an untied time, weighted_average = death_weight_sum / 1
+            wa = pre.death_weight_sum[untied]
+            gradient += pre.death_x_sum[untied].sum(0) - (wa[:, None] * summand).sum(0)
+            log_lik += (pre.death_x_sum[untied] @ beta).sum() + (wa * np.log(denom_untied)).sum()
+            a1 = risk_phi_xx[untied] * denom_untied[:, None, None]
+            a2 = np.einsum("ki,kj->kij", summand, summand)
+            hessian += np.einsum("k,kij->ij", wa, a2 - a1)
+
+        # ---- tied death times ----
+        for t_idx in pre.tied_time_idx:
+            tied_count = pre.tie_sizes[t_idx]
+            start = pre.tie_block_start[t_idx]
+            deaths = slice(start, start + tied_count)
+
+            tie_phi = phi_death[deaths].sum()
+            tie_phi_x = phi_x_death[deaths].sum(0)
+            xi_deaths = pre.death_X[deaths]
+            tie_phi_xx = np.dot(xi_deaths.T, phi_death[deaths, None] * xi_deaths)
+
+            # W = total death weight at this death time.  When W is integral (the
+            # replication / case-weight regime) the tied set represents W replicated
+            # deaths, so ordinary Efron is evaluated with W virtual steps of size 1/W
+            # and the already-removed mass is the fraction l/W of the weighted tie
+            # set.  This is term-for-term identical to unweighted Efron on the
+            # replicated dataset.
+            #
+            # For fractional weights there is no natural integral number of
+            # replicated deaths, so we use the continuous convention of tied_count
+            # (death rows) equal steps with the weighted average W / tied_count as
+            # the per-step mass.  With unit weights W == tied_count and both
+            # conventions coincide with the standard unweighted Efron estimator.
+            W = pre.death_weight_sum[t_idx]
+            x_death_sum = pre.death_x_sum[t_idx]
+            n_steps = int(round(W))
+            integral_weights = abs(W - n_steps) < 1e-9 and n_steps >= tied_count
+
+            if integral_weights:
+                step_fractions = np.arange(n_steps) / W
+                weighted_average = 1.0
+            else:
+                step_fractions = np.arange(tied_count) / tied_count
+                weighted_average = W / tied_count
+
+            denom = 1.0 / (risk_phi[t_idx] - step_fractions * tie_phi)
+            numer = risk_phi_x[t_idx] - np.outer(step_fractions, tie_phi_x)
+
+            a1 = np.einsum("ab,i->ab", risk_phi_xx[t_idx], denom) - np.einsum(
+                "ab,i->ab", tie_phi_xx, step_fractions * denom
+            )
+            summand = numer * denom[:, None]
+            a2 = summand.T.dot(summand)
+
+            gradient += x_death_sum - weighted_average * summand.sum(0)
+            log_lik += np.dot(x_death_sum, beta) + weighted_average * np.log(denom).sum()
+            hessian += weighted_average * (a2 - a1)
+
+    return hessian, gradient, log_lik
+
+
+def _efron_baseline_from_precomputed(pre, beta):
+    """
+    Efron baseline cumulative hazard for one stratum, evaluated at the stratum's
+    distinct death times.
+
+    For an untied death time the increment is the (weighted) Breslow step
+    ``W / S0(t)``.  For a tied time with total death weight ``W`` and total death
+    phi ``D``, the increment averages the inverse of the Efron-adjusted risk set
+    over the ``W`` virtual steps and rescales by ``W``:
+
+        h_0(t) = sum_{l=0}^{W-1} 1 / (S0(t) - (l/W) D)
+
+    With unit weights ``W`` is the number of deaths (ordinary Efron); an integer
+    weight is exactly equivalent to replicating the observation, so this matches the
+    replicated-data estimate.  A global rescaling of the weights cancels everywhere,
+    making the estimate scale invariant.
+    """
+    phi = pre.weights * np.exp(np.dot(pre.X, beta))
+    risk_phi, _, _ = pre.risk_set_sums(phi)
+
+    phi_death = phi[pre.death_mask][pre.death_order]
+    baseline_increments = np.zeros(pre.n_death_times)
+
+    # empty risk sets in degenerate data yield inf increments; silence the scalar
+    # divide-by-zero warning (the caller's checks already flag such data).
+    with np.errstate(divide="ignore", invalid="ignore"):
+        # untied death times: single (weighted) Breslow step
+        untied = pre.tie_sizes == 1
+        baseline_increments[untied] = pre.death_weight_sum[untied] / risk_phi[untied]
+
+        for t_idx in pre.tied_time_idx:
+            tied_count = pre.tie_sizes[t_idx]
+            start = pre.tie_block_start[t_idx]
+            deaths = slice(start, start + tied_count)
+            tie_phi = phi_death[deaths].sum()
+            W = pre.death_weight_sum[t_idx]
+
+            # Match the likelihood's tie convention: integral W -> W replicated Efron
+            # steps of unit weight; fractional W -> tied_count continuous steps whose
+            # per-step mass is the weighted average W / tied_count.
+            n_steps = int(round(W))
+            integral_weights = abs(W - n_steps) < 1e-9 and n_steps >= tied_count
+            if integral_weights:
+                step_fractions = np.arange(n_steps) / W
+                weighted_average = 1.0
+            else:
+                step_fractions = np.arange(tied_count) / tied_count
+                weighted_average = W / tied_count
+
+            denom = 1.0 / (risk_phi[t_idx] - step_fractions * tie_phi)
+            baseline_increments[t_idx] = weighted_average * denom.sum()
+
+    return pre.death_times, np.cumsum(baseline_increments)
 
 
 class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMixin):
@@ -150,7 +419,7 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
         formula: str, optional
             A R-like formula for transforming the covariates
         fit_options: dict, optional
-            Override the default values in NR algorithm:
+            Override the default values in the NR algorithm:
                 step_size: 0.95,
                 precision: 1e-07,
                 r_precision=1e-9,
@@ -181,7 +450,9 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
 
         if weights_col is None:
             self.weights_col = None
-            assert "__weights" not in df.columns, "__weights is an internal lifelines column, please rename your column first."
+            assert (
+                "__weights" not in df.columns
+            ), "__weights is an internal lifelines column, please rename your column first."
             df["__weights"] = 1.0
         else:
             self.weights_col = weights_col
@@ -213,6 +484,12 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
         self._norm_mean = X.mean(0)
         self._norm_std = X.std(0)
 
+        # Beta-independent risk-set structure, computed once and reused by every
+        # Newton-Raphson iteration and the baseline hazard computation.
+        self._precomputed = self._precompute(
+            normalize(X, self._norm_mean, self._norm_std), events, start, stop, weights
+        )
+
         beta_, self.log_likelihood_, self._hessian_ = self._newton_raphson_for_efron_model(
             normalize(X, self._norm_mean, self._norm_std),
             events,
@@ -223,11 +500,15 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
             show_progress=show_progress,
             **utils.coalesce(fit_options, {}),
         )
+        # coefficients on the normalized covariate scale; matches the precomputed X
+        self._normalized_beta_ = beta_
 
         self.params_ = pd.Series(beta_, index=pd.Index(X.columns, name="covariate"), name="coef") / self._norm_std
         if self._hessian_.size > 0:
             # possible if the df is trivial (no covariate columns)
-            self.variance_matrix_ = pd.DataFrame(-inv(self._hessian_) / np.outer(self._norm_std, self._norm_std), index=X.columns)
+            self.variance_matrix_ = pd.DataFrame(
+                -inv(self._hessian_) / np.outer(self._norm_std, self._norm_std), index=X.columns
+            )
 
         else:
             self.variance_matrix_ = pd.DataFrame(index=X.columns, columns=X.columns)
@@ -257,6 +538,20 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
         check_for_instantaneous_events_at_time_zero(start, stop)
         check_for_instantaneous_events_at_death_time(events, start, stop)
 
+    def _precompute(self, X, events, start, stop, weights):
+        """Build the beta-independent risk-set structure for each stratum."""
+        if self.strata is None:
+            return {None: _PrecomputedEfronModel(X.values, events.values, start.values, stop.values, weights.values)}
+        precomputed = {}
+        for (
+            (stratified_X, stratified_events, stratified_start, stratified_stop, stratified_W),
+            stratum,
+        ) in self._partition_by_strata(X, events, start, stop, weights):
+            precomputed[stratum] = _PrecomputedEfronModel(
+                stratified_X, stratified_events, stratified_start, stratified_stop, stratified_W
+            )
+        return precomputed
+
     def _partition_by_strata(self, X, events, start, stop, weights):
         for stratum, stratified_X in X.groupby(self.strata):
             stratified_W = weights.loc[stratum]
@@ -270,12 +565,6 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
                 stratified_stop.values,
                 stratified_W.values,
             ), stratum
-
-    def _partition_by_strata_and_apply(self, X, events, start, stop, weights, function, *args):
-        for ((stratified_X, stratified_events, stratified_start, stratified_stop, stratified_W), _) in self._partition_by_strata(
-            X, events, start, stop, weights
-        ):
-            yield function(stratified_X, stratified_events, stratified_start, stratified_stop, stratified_W, *args)
 
     def _compute_z_values(self):
         return self.params_ / self.standard_errors_
@@ -335,23 +624,8 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
         initial_point=None,
     ):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
         """
-        Newton Raphson algorithm for fitting CPH model.
-
-        Parameters
-        ----------
-        df: DataFrame
-        stop_times_events: DataFrame
-             meta information about the subjects history
-        show_progress: bool, optional (default: True)
-            to show verbose output of convergence
-        step_size: float
-            > 0 to determine a starting step size in NR algorithm.
-        precision: float
-            the algorithm stops if the norm of delta between
-            successive positions is less than ``precision``.
-        r_precision: float, optional
-            the algorithms stops if the relative decrease in log-likelihood
-            between successive iterations goes below ``r_precision``.
+        Newton Raphson algorithm for fitting the (time-varying) Cox model with
+        Efron's method for handling tied event times.
 
         Returns
         --------
@@ -361,14 +635,13 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
 
         # soft penalizer functions, from https://www.cs.ubc.ca/cgi-bin/tr/2009/TR-2009-19.pdf
         soft_abs = lambda x, a: 1 / a * (anp.logaddexp(0, -a * x) + anp.logaddexp(0, a * x))
+        n, d = df.shape
         penalizer = (
             lambda beta, a: n
             * (self.penalizer * (self.l1_ratio * (soft_abs(beta, a)) + 0.5 * (1 - self.l1_ratio) * (beta**2))).sum()
         )
         d_penalizer = elementwise_grad(penalizer)
         dd_penalizer = elementwise_grad(d_penalizer)
-
-        n, d = df.shape
 
         # make sure betas are correct size.
         if initial_point is not None:
@@ -387,18 +660,14 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
         while converging:
             i += 1
 
-            if self.strata is None:
-                h, g, ll = self._get_gradients(df.values, events.values, start.values, stop.values, weights.values, beta)
-            else:
-                g = np.zeros_like(beta)
-                h = np.zeros((d, d))
-                ll = 0
-                for _h, _g, _ll in self._partition_by_strata_and_apply(
-                    df, events, start, stop, weights, self._get_gradients, beta
-                ):
-                    g += _g
-                    h += _h
-                    ll += _ll
+            g = np.zeros_like(beta)
+            h = np.zeros((d, d))
+            ll = 0
+            for pre in self._precomputed.values():
+                _h, _g, _ll = _efron_gradient_from_precomputed(pre, beta)
+                g += _g
+                h += _h
+                ll += _ll
 
             if i == 1 and np.all(beta == 0):
                 # this is a neat optimization, the null partial likelihood
@@ -413,7 +682,22 @@ class CoxTimeVaryingFitter(SemiParametricRegressionFitter, ProportionalHazardMix
 
             try:
                 # reusing a piece to make g * inv(h) * g.T faster later
+                # note: numpy.linalg.LinAlgError subclasses ValueError, so it must
+                # be caught before the generic ValueError handler below.
                 inv_h_dot_g_T = spsolve(-h, g, assume_a="pos")
+            except LinAlgError as e:
+                # A (near-)singular Hessian signals complete separation or extreme
+                # collinearity.  Fall back to a least-squares step so the iteration
+                # can continue and surface the usual convergence warning; only give
+                # up if no finite step can be produced.
+                inv_h_dot_g_T, *_ = np.linalg.lstsq(-h, g, rcond=None)
+                if np.any(~np.isfinite(inv_h_dot_g_T)):
+                    raise ConvergenceError(
+                        """Convergence halted due to matrix inversion problems. Suspicion is high colinearity. Please see the following tips in the lifelines documentation:
+https://lifelines.readthedocs.io/en/latest/Examples.html#problems-with-convergence-in-the-cox-proportional-hazard-model
+""",
+                        e,
+                    )
             except ValueError as e:
                 if "infs or NaNs" in str(e):
                     raise ConvergenceError(
@@ -425,13 +709,6 @@ https://lifelines.readthedocs.io/en/latest/Examples.html#problems-with-convergen
                 else:
                     # something else?
                     raise e
-            except LinAlgError as e:
-                raise ConvergenceError(
-                    """Convergence halted due to matrix inversion problems. Suspicion is high colinearity. Please see the following tips in the lifelines documentation:
-https://lifelines.readthedocs.io/en/latest/Examples.html#problems-with-convergence-in-the-cox-proportional-hazard-model
-""",
-                    e,
-                )
 
             delta = step_size * inv_h_dot_g_T
 
@@ -478,6 +755,8 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
 
             beta += delta
 
+            previous_ll = ll
+
         if show_progress and completed:
             print("Convergence completed after %d iterations." % (i))
         elif show_progress and not completed:
@@ -486,7 +765,7 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
         # report to the user problems that we detect.
         if completed and norm_delta > 0.1:
             warnings.warn(
-                "Newton-Raphson convergence completed but norm(delta) is still high, %.3f. This may imply non-unique solutions to the maximum likelihood. Perhaps there is colinearity or complete separation in the dataset?"
+                "Newton-Raphson convergence completed but norm(delta) is still high, %.3f. This may imply non-unique solutions to maximum likelihood. Perhaps there is colinearity or complete separation in the dataset?"
                 % norm_delta,
                 ConvergenceWarning,
             )
@@ -498,7 +777,13 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
     @staticmethod
     def _get_gradients(X, events, start, stop, weights, beta):  # pylint: disable=too-many-locals
         """
-        Calculates the first and second order vector differentials, with respect to beta.
+        Calculates the first and second order vector differentials, with respect to beta,
+        for a single stratum of counting-process (start, stop] data.
+
+        This is a reference implementation kept for backwards compatibility
+        (``CoxPHFitter`` calls it for left-truncated data). The fast path used by
+        :meth:`fit` precomputes the beta-independent structure and calls
+        :func:`_efron_gradient_from_precomputed` instead.
 
         Returns
         -------
@@ -506,83 +791,8 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
         gradient: (1, d) numpy array
         log_likelihood: float
         """
-
-        _, d = X.shape
-        hessian = np.zeros((d, d))
-        gradient = np.zeros(d)
-        log_lik = 0
-        unique_death_times = np.unique(stop[events])
-
-        for t in unique_death_times:
-
-            # I feel like this can be made into some tree-like structure
-            ix = (start < t) & (t <= stop)
-
-            X_at_t = X[ix]
-            weights_at_t = weights[ix]
-            stops_events_at_t = stop[ix]
-            events_at_t = events[ix]
-
-            phi_i = weights_at_t * np.exp(np.dot(X_at_t, beta))
-            phi_x_i = phi_i[:, None] * X_at_t
-            phi_x_x_i = np.dot(X_at_t.T, phi_x_i)
-
-            # Calculate sums of Risk set
-            risk_phi = array_sum_to_scalar(phi_i)
-            risk_phi_x = matrix_axis_0_sum_to_1d_array(phi_x_i)
-            risk_phi_x_x = phi_x_x_i
-
-            # Calculate the sums of Tie set
-            deaths = events_at_t & (stops_events_at_t == t)
-
-            tied_death_counts = array_sum_to_scalar(deaths.astype(int))  # should always at least 1. Why? TODO
-
-            xi_deaths = X_at_t[deaths]
-
-            x_death_sum = matrix_axis_0_sum_to_1d_array(weights_at_t[deaths, None] * xi_deaths)
-
-            weight_count = array_sum_to_scalar(weights_at_t[deaths])
-            weighted_average = weight_count / tied_death_counts
-
-            #
-            # This code is near identical to the _batch algorithm in CoxPHFitter. In fact, see _batch for comments.
-            #
-
-            if tied_death_counts > 1:
-
-                # A good explanation for how Efron handles ties. Consider three of five subjects who fail at the time.
-                # As it is not known a priori that who is the first to fail, so one-third of
-                # (φ1 + φ2 + φ3) is adjusted from sum_j^{5} φj after one fails. Similarly two-third
-                # of (φ1 + φ2 + φ3) is adjusted after first two individuals fail, etc.
-
-                # a lot of this is now in Einstein notation for performance, but see original "expanded" code here
-                # https://github.com/CamDavidsonPilon/lifelines/blob/e7056e7817272eb5dff5983556954f56c33301b1/lifelines/fitters/cox_time_varying_fitter.py#L458-L490
-
-                tie_phi = array_sum_to_scalar(phi_i[deaths])
-                tie_phi_x = matrix_axis_0_sum_to_1d_array(phi_x_i[deaths])
-                tie_phi_x_x = np.dot(xi_deaths.T, phi_i[deaths, None] * xi_deaths)
-
-                increasing_proportion = np.arange(tied_death_counts) / tied_death_counts
-                denom = 1.0 / (risk_phi - increasing_proportion * tie_phi)
-                numer = risk_phi_x - np.outer(increasing_proportion, tie_phi_x)
-
-                a1 = np.einsum("ab, i->ab", risk_phi_x_x, denom) - np.einsum(
-                    "ab, i->ab", tie_phi_x_x, increasing_proportion * denom
-                )
-            else:
-                # no tensors here, but do some casting to make it easier in the converging step next.
-                denom = 1.0 / np.array([risk_phi])
-                numer = risk_phi_x
-                a1 = risk_phi_x_x * denom
-
-            summand = numer * denom[:, None]
-            a2 = summand.T.dot(summand)
-
-            gradient = gradient + x_death_sum - weighted_average * summand.sum(0)
-            log_lik = log_lik + np.dot(x_death_sum, beta) + weighted_average * np.log(denom).sum()
-            hessian = hessian + weighted_average * (a2 - a1)
-
-        return hessian, gradient, log_lik
+        pre = _PrecomputedEfronModel(X, events, start, stop, weights)
+        return _efron_gradient_from_precomputed(pre, beta)
 
     def predict_log_partial_hazard(self, X) -> pd.Series:
         r"""
@@ -606,7 +816,7 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
         -----
         If X is a DataFrame, the order of the columns do not matter. But
         if X is an array, then the column ordering is assumed to be the
-        same as the training dataset.
+        same as the training model.
         """
         hazard_names = self.params_.index
 
@@ -639,7 +849,7 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
         -----
         If X is a DataFrame, the order of the columns do not matter. But
         if X is an array, then the column ordering is assumed to be the
-        same as the training dataset.
+        same as the training model.
 
         """
         return np.exp(self.predict_log_partial_hazard(X))
@@ -658,7 +868,7 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
             only display a subset of ``summary`` columns. Default all.
         kwargs:
             print additional meta data in the output (useful to provide model names, dataset names, etc.) when comparing
-            multiple outputs.
+            outputs.
 
         """
         justify = string_rjustify(18)
@@ -735,7 +945,11 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
         degrees_freedom = self.params_.shape[0]
         p_value = _chisq_test_p_value(test_stat, degrees_freedom=degrees_freedom)
         return StatisticalResult(
-            p_value, test_stat, name="log-likelihood ratio test", degrees_freedom=degrees_freedom, null_distribution="chi squared"
+            p_value,
+            test_stat,
+            name="log-likelihood ratio test",
+            degrees_freedom=degrees_freedom,
+            null_distribution="chi squared",
         )
 
     def plot(self, columns=None, ax=None, **errorbar_kwargs):
@@ -794,35 +1008,56 @@ See https://stats.stackexchange.com/questions/11109/how-to-deal-with-perfect-sep
 
         return ax
 
-    def _compute_cumulative_baseline_hazard(self, tv_data, events, start, stop, weights):  # pylint: disable=too-many-locals
+    def _compute_cumulative_baseline_hazard(
+        self, tv_data, events, start, stop, weights
+    ):  # pylint: disable=too-many-locals
+        """
+        Efron estimate of the baseline cumulative hazard.
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            hazards = self.predict_partial_hazard(tv_data).values
+        The hazard increments are computed per stratum from the precomputed
+        beta-independent risk-set structure, so this is linear in the number of
+        intervals rather than quadratic.  A global rescaling of the weights leaves
+        both the numerator (death weights) and the denominator (weighted risk set)
+        unchanged, hence the estimate is scale invariant.
+        """
+        # beta on the normalized covariate scale used while fitting (the
+        # precomputed structure stores the normalized design matrix).
+        beta = self._normalized_beta_
 
-        unique_death_times = np.unique(stop[events.values])
-        baseline_hazard_ = pd.DataFrame(
-            np.zeros_like(unique_death_times).astype(float), index=unique_death_times, columns=["baseline hazard"]
+        if self.strata is None:
+            death_times, cumulative = _efron_baseline_from_precomputed(self._precomputed[None], beta)
+            return pd.DataFrame(
+                cumulative,
+                index=pd.Index(death_times, name=stop.name if hasattr(stop, "name") else None),
+                columns=["baseline cumulative hazard"],
+            )
+
+        strata_frames = []
+        for stratum, pre in self._precomputed.items():
+            death_times, cumulative = _efron_baseline_from_precomputed(pre, beta)
+            strata_frames.append(
+                pd.Series(
+                    cumulative,
+                    index=pd.Index(death_times),
+                    name=stratum if not isinstance(stratum, tuple) else stratum,
+                )
+            )
+
+        # Each stratum has its own death times and its own cumulative hazard.  Align
+        # all strata on the union of death times, then carry each stratum's last
+        # cumulative value forward independently (never across strata).
+        baseline_hazard_ = pd.concat(strata_frames, axis=1).sort_index()
+        baseline_hazard_ = baseline_hazard_.ffill().fillna(0.0)
+        baseline_hazard_.columns = pd.MultiIndex.from_tuples(
+            [c if isinstance(c, tuple) else (c,) for c in baseline_hazard_.columns],
+            names=_to_list(self.strata),
         )
-
-        for t in unique_death_times:
-            ix = (start.values < t) & (t <= stop.values)
-
-            events_at_t = events.values[ix]
-            stops_at_t = stop.values[ix]
-            weights_at_t = weights.values[ix]
-            hazards_at_t = hazards[ix]
-
-            deaths = events_at_t & (stops_at_t == t)
-
-            death_counts = (weights_at_t.squeeze() * deaths).sum()  # should always be atleast 1.
-            baseline_hazard_.loc[t] = death_counts / hazards_at_t.sum()
-
-        return baseline_hazard_.cumsum()
+        return baseline_hazard_
 
     def _compute_baseline_survival(self):
         survival_df = np.exp(-self.baseline_cumulative_hazard_)
-        survival_df.columns = ["baseline survival"]
+        if self.strata is None:
+            survival_df.columns = ["baseline survival"]
         return survival_df
 
     def __repr__(self):

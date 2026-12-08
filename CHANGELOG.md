@@ -1,5 +1,9 @@
 ## Changelog
 
+#### Unreleased
+ - Fix `CoxTimeVaryingFitter` weighted baseline cumulative hazard: it previously scaled with the observation weights (multiplying all weights by 10 inflated the baseline 10x). The Efron baseline is now weight-scale invariant, integer weights are equivalent to replicating observations, and stratified fits report a separate baseline hazard per stratum.
+ - Greatly speed up weighted (and unweighted) `CoxTimeVaryingFitter` fits by replacing the per-death-time risk-set scan with a vectorized entry/exit cumulative-sum algorithm built once and reused across Newton-Raphson iterations.
+
 #### 0.30.3 - 2026-03-05
  - Revoke the 0.30.2 release and republish as 0.30.3.
  - Require Python >= 3.11 in package metadata.
