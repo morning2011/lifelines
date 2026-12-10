@@ -4,7 +4,7 @@ import numpy as np
 from lifelines.utils.btree import _BTree
 
 
-def somers_d(event_times, x, event_observed=None) -> float:
+def somers_d(event_times, x, event_observed=None, weights=None) -> float:
     """
     A measure of rank association between [-1, 1] between a censored variable, event_times,
     and another (uncensored) variable, x. -1 is strong anti-correlation, 1 is strong correlation.
@@ -16,6 +16,8 @@ def somers_d(event_times, x, event_observed=None) -> float:
         a length-n iterable to compare against
     event_observed: iterable, optional
         a length-n iterable censoring flags, 1 if observed, 0 if not. Default None assumes all observed.
+    weights: iterable, optional
+        a length-n iterable of observation weights. Default None assumes all weights are 1.
 
 
     Examples
@@ -30,10 +32,10 @@ def somers_d(event_times, x, event_observed=None) -> float:
 
 
     """
-    return 2 * concordance_index(event_times, x, event_observed) - 1
+    return 2 * concordance_index(event_times, x, event_observed, weights) - 1
 
 
-def concordance_index(event_times, predicted_scores, event_observed=None) -> float:
+def concordance_index(event_times, predicted_scores, event_observed=None, weights=None) -> float:
     """
     Calculates the concordance index (C-index) between a series
     of event times and a predicted score. The first is the real survival times from
@@ -67,6 +69,11 @@ def concordance_index(event_times, predicted_scores, event_observed=None) -> flo
         a length-n iterable of predicted scores - these could be survival times, or hazards, etc. See https://stats.stackexchange.com/questions/352183/use-median-survival-time-to-calculate-cph-c-statistic/352435#352435
     event_observed: iterable, optional
         a length-n iterable censoring flags, 1 if observed, 0 if not. Default None assumes all observed.
+    weights: iterable, optional
+        a length-n iterable of non-negative observation weights. Each pair of observations is counted
+        with the product of their weights, so integer weights give the same result as replicating
+        observations (rows) accordingly, and rescaling all weights by a constant does not change the
+        result. Default None assumes all weights are 1.
 
     Returns
     -------
@@ -88,19 +95,25 @@ def concordance_index(event_times, predicted_scores, event_observed=None) -> flo
         concordance_index(df['T'], -cph.predict_partial_hazard(df), df['E'])
 
     """
-    event_times, predicted_scores, event_observed = _preprocess_scoring_data(event_times, predicted_scores, event_observed)
-    num_correct, num_tied, num_pairs = _concordance_summary_statistics(event_times, predicted_scores, event_observed)
+    event_times, predicted_scores, event_observed, weights = _preprocess_scoring_data(
+        event_times, predicted_scores, event_observed, weights
+    )
+    num_correct, num_tied, num_pairs = _concordance_summary_statistics(
+        event_times, predicted_scores, event_observed, weights
+    )
 
     return _concordance_ratio(num_correct, num_tied, num_pairs)
 
 
-def _concordance_ratio(num_correct: int, num_tied: int, num_pairs: int) -> float:
+def _concordance_ratio(num_correct: float, num_tied: float, num_pairs: float) -> float:
     if num_pairs == 0:
         raise ZeroDivisionError("No admissable pairs in the dataset.")
     return (num_correct + num_tied / 2) / num_pairs
 
 
-def _concordance_summary_statistics(event_times, predicted_event_times, event_observed):  # pylint: disable=too-many-locals
+def _concordance_summary_statistics(
+    event_times, predicted_event_times, event_observed, weights=None
+):  # pylint: disable=too-many-locals
     """Find the concordance index in n * log(n) time.
 
     Assumes the data has been verified by lifelines.utils.concordance_index first.
@@ -139,8 +152,17 @@ def _concordance_summary_statistics(event_times, predicted_event_times, event_ob
     # are comparable all the observations that died at the same time or previously). However, we do
     # NOT add them to the pool at the end, because they are NOT comparable with any observations
     # that leave the study afterward--whether or not those observations get censored.
+    #
+    # Observation weights are handled by counting each pair with the product of the weights of the
+    # two observations involved. The pool keeps a running total of inserted weights, and each
+    # comparison of an observation against the pool is multiplied by that observation's weight.
+    # This makes integer weights exactly equivalent to replicating rows, and the final ratio is
+    # invariant to rescaling all weights by a constant.
     if np.logical_not(event_observed).all():
         return (0, 0, 0)
+
+    if weights is None:
+        weights = np.ones(event_times.shape[0], dtype=float)
 
     died_mask = event_observed.astype(bool)
     # TODO: is event_times already sorted? That would be nice...
@@ -148,18 +170,20 @@ def _concordance_summary_statistics(event_times, predicted_event_times, event_ob
     ix = np.argsort(died_truth)
     died_truth = died_truth[ix]
     died_pred = predicted_event_times[died_mask][ix]
+    died_weights = weights[died_mask][ix]
 
     censored_truth = event_times[~died_mask]
     ix = np.argsort(censored_truth)
     censored_truth = censored_truth[ix]
     censored_pred = predicted_event_times[~died_mask][ix]
+    censored_weights = weights[~died_mask][ix]
 
     censored_ix = 0
     died_ix = 0
     times_to_compare = _BTree(np.unique(died_pred))
-    num_pairs = np.int64(0)
-    num_correct = np.int64(0)
-    num_tied = np.int64(0)
+    num_pairs = 0.0
+    num_correct = 0.0
+    num_tied = 0.0
 
     # we iterate through cases sorted by exit time:
     # - First, all cases that died at time t0. We add these to the sortedlist of died times.
@@ -170,12 +194,16 @@ def _concordance_summary_statistics(event_times, predicted_event_times, event_ob
         has_more_died = died_ix < len(died_truth)
         # Should we look at some censored indices next, or died indices?
         if has_more_censored and (not has_more_died or died_truth[died_ix] > censored_truth[censored_ix]):
-            pairs, correct, tied, next_ix = _handle_pairs(censored_truth, censored_pred, censored_ix, times_to_compare)
+            pairs, correct, tied, next_ix = _handle_pairs(
+                censored_truth, censored_pred, censored_weights, censored_ix, times_to_compare
+            )
             censored_ix = next_ix
         elif has_more_died and (not has_more_censored or died_truth[died_ix] <= censored_truth[censored_ix]):
-            pairs, correct, tied, next_ix = _handle_pairs(died_truth, died_pred, died_ix, times_to_compare)
-            for pred in died_pred[died_ix:next_ix]:
-                times_to_compare.insert(pred)
+            pairs, correct, tied, next_ix = _handle_pairs(
+                died_truth, died_pred, died_weights, died_ix, times_to_compare
+            )
+            for pred, w in zip(died_pred[died_ix:next_ix], died_weights[died_ix:next_ix]):
+                times_to_compare.insert(pred, w)
             died_ix = next_ix
         else:
             assert not (has_more_died or has_more_censored)
@@ -188,36 +216,40 @@ def _concordance_summary_statistics(event_times, predicted_event_times, event_ob
     return (num_correct, num_tied, num_pairs)
 
 
-def _handle_pairs(truth, pred, first_ix, times_to_compare):
+def _handle_pairs(truth, pred, weights, first_ix, times_to_compare):
     """
     Handle all pairs that exited at the same time as truth[first_ix].
 
     Returns
     -------
       (pairs, correct, tied, next_ix)
-      new_pairs: The number of new comparisons performed
-      new_correct: The number of comparisons correctly predicted
+      pairs: The (weighted) number of new comparisons performed
+      correct: The (weighted) number of comparisons correctly predicted
+      tied: The (weighted) number of comparisons with tied predictions
       next_ix: The next index that needs to be handled
     """
     next_ix = first_ix
     while next_ix < len(truth) and truth[next_ix] == truth[first_ix]:
         next_ix += 1
-    pairs = len(times_to_compare) * (next_ix - first_ix)
-    correct = np.int64(0)
-    tied = np.int64(0)
+    pairs = times_to_compare.total_weight * weights[first_ix:next_ix].sum()
+    correct = 0.0
+    tied = 0.0
     for i in range(first_ix, next_ix):
         rank, count = times_to_compare.rank(pred[i])
-        correct += rank
-        tied += count
+        w = weights[i]
+        correct += w * rank
+        tied += w * count
 
     return (pairs, correct, tied, next_ix)
 
 
-def _naive_concordance_summary_statistics(event_times, predicted_event_times, event_observed):
+def _naive_concordance_summary_statistics(event_times, predicted_event_times, event_observed, weights=None):
     """
     Fallback, simpler method to compute concordance.
 
     """
+    if weights is None:
+        weights = np.ones(event_times.shape[0], dtype=float)
 
     def _valid_comparison(time_a, time_b, event_a, event_b):
         """True if times can be compared."""
@@ -248,6 +280,7 @@ def _naive_concordance_summary_statistics(event_times, predicted_event_times, ev
     for a, time_a in enumerate(event_times):
         pred_a = predicted_event_times[a]
         event_a = event_observed[a]
+        weight_a = weights[a]
         # Don't want to double count
         for b in range(a + 1, len(event_times)):
             time_b = event_times[b]
@@ -255,22 +288,25 @@ def _naive_concordance_summary_statistics(event_times, predicted_event_times, ev
             event_b = event_observed[b]
 
             if _valid_comparison(time_a, time_b, event_a, event_b):
-                num_pairs += 1.0
+                pair_weight = weight_a * weights[b]
+                num_pairs += pair_weight
                 crct, ties = _concordance_value(time_a, time_b, pred_a, pred_b, event_a, event_b)
-                num_correct += crct
-                num_tied += ties
+                num_correct += crct * pair_weight
+                num_tied += ties * pair_weight
 
     return (num_correct, num_tied, num_pairs)
 
 
-def naive_concordance_index(event_times, predicted_event_times, event_observed=None) -> float:
-    event_times, predicted_event_times, event_observed = _preprocess_scoring_data(
-        event_times, predicted_event_times, event_observed
+def naive_concordance_index(event_times, predicted_event_times, event_observed=None, weights=None) -> float:
+    event_times, predicted_event_times, event_observed, weights = _preprocess_scoring_data(
+        event_times, predicted_event_times, event_observed, weights
     )
-    return _concordance_ratio(*_naive_concordance_summary_statistics(event_times, predicted_event_times, event_observed))
+    return _concordance_ratio(
+        *_naive_concordance_summary_statistics(event_times, predicted_event_times, event_observed, weights)
+    )
 
 
-def _preprocess_scoring_data(event_times, predicted_scores, event_observed):
+def _preprocess_scoring_data(event_times, predicted_scores, event_observed, weights=None):
     event_times = np.asarray(event_times, dtype=float)
     predicted_scores = np.asarray(predicted_scores, dtype=float)
 
@@ -295,9 +331,18 @@ def _preprocess_scoring_data(event_times, predicted_scores, event_observed):
         if event_observed.shape != event_times.shape:
             raise ValueError("Observed events must be 1-dimensional of same length as event times")
 
+    if weights is None:
+        weights = np.ones(event_times.shape[0], dtype=float)
+    else:
+        weights = np.asarray(weights, dtype=float).ravel()
+        if weights.shape != event_times.shape:
+            raise ValueError("Weights must be 1-dimensional of same length as event times")
+        if (weights < 0).any():
+            raise ValueError("Weights must be non-negative")
+
     # check for NaNs
-    for a in [event_times, predicted_scores, event_observed]:
+    for a in [event_times, predicted_scores, event_observed, weights]:
         if np.isnan(a).any():
             raise ValueError("NaNs detected in inputs, please correct or drop.")
 
-    return event_times, predicted_scores, event_observed
+    return event_times, predicted_scores, event_observed, weights

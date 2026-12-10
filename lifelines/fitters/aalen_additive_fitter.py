@@ -189,7 +189,10 @@ class AalenAdditiveFitter(RegressionFitter):
 
         self._index = self.hazards_.index
 
-        self._predicted_hazards_ = self.predict_cumulative_hazard(df).iloc[-1].values.ravel()
+        # align predictions with the durations/event/weights vectors, which were sorted during preprocessing
+        self._predicted_hazards_ = (
+            self.predict_cumulative_hazard(df).iloc[-1].reindex(self.durations.index).values.ravel()
+        )
         return self
 
     def _fit_model(self, X, T, E, weights, show_progress):
@@ -490,7 +493,9 @@ It's important to know that the naive variance estimates of the coefficients are
         """
         # pylint: disable=access-member-before-definition
         if hasattr(self, "_predicted_hazards_"):
-            self._concordance_score_ = concordance_index(self.durations, -self._predicted_hazards_, self.event_observed)
+            self._concordance_score_ = concordance_index(
+                self.durations, -self._predicted_hazards_, self.event_observed, self.weights
+            )
             del self._predicted_hazards_
             return self._concordance_score_
         return self._concordance_score_
@@ -587,6 +592,7 @@ It's important to know that the naive variance estimates of the coefficients are
 
         T = df.pop(self.duration_col).astype(float)
         E = df.pop(self.event_col).astype(bool)
+        W = df.pop(self.weights_col) if self.weights_col else None
 
         predictions = self.predict_median(df)
-        return concordance_index(T, predictions, event_observed=E)
+        return concordance_index(T, predictions, event_observed=E, weights=W)

@@ -1,5 +1,10 @@
 ## Changelog
 
+#### Unreleased
+ - `concordance_index` (and `somers_d`) now accept optional observation `weights`. Each pair is counted with the product of the pair's weights, so integer weights match replicating rows and rescaling all weights leaves the result unchanged. The weighted calculation stays `n log n` time and `n` memory.
+ - `concordance_index_` and `score(..., scoring_method="concordance_index")` on `CoxPHFitter` (including stratified fits), `AalenAdditiveFitter`, and parametric regression models (e.g. AFT fitters) now respect the observation weights used at fit time.
+ - Fix `AalenAdditiveFitter.concordance_index_` comparing predictions against differently-sorted durations, which understated the score.
+
 #### 0.30.3 - 2026-03-05
  - Revoke the 0.30.2 release and republish as 0.30.3.
  - Require Python >= 3.11 in package metadata.

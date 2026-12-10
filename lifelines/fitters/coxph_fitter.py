@@ -2720,7 +2720,7 @@ See https://stats.stackexchange.com/q/11109/11867 for more.\n",
         elif scoring_method == "concordance_index":
             predictions = -self.predict_partial_hazard(df)
             # TODO: move strata logic into concordance_index.
-            return concordance_index(T, predictions, event_observed=E)
+            return concordance_index(T, predictions, event_observed=E, weights=W)
 
         else:
             raise NotImplementedError()
@@ -2749,7 +2749,7 @@ See https://stats.stackexchange.com/q/11109/11867 for more.\n",
                     if _df.shape[0] == 1:
                         continue
                     _num_correct, _num_tied, _num_pairs = _concordance_summary_statistics(
-                        _df["T"].values, -_df["P"].values, _df["E"].values
+                        _df["T"].values, -_df["P"].values, _df["E"].values, _df["W"].values
                     )
                     num_correct += _num_correct
                     num_tied += _num_tied
@@ -2757,7 +2757,7 @@ See https://stats.stackexchange.com/q/11109/11867 for more.\n",
             else:
                 df = self._predicted_partial_hazards_
                 num_correct, num_tied, num_pairs = _concordance_summary_statistics(
-                    df["T"].values, -df["P"].values, df["E"].values
+                    df["T"].values, -df["P"].values, df["E"].values, df["W"].values
                 )
 
             self._concordance_index_ = _concordance_ratio(num_correct, num_tied, num_pairs)

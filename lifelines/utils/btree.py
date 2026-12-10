@@ -11,10 +11,10 @@ class _BTree:
     we can simply do the following:
 
     - Store the final tree in flattened form in an array (so node i's children are 2i+1, 2i+2)
-    - Additionally, store the current size of each subtree in another array with the same indices
-    - To insert a value, just find its index, increment the size of the subtree at that index and
-      propagate
-    - To get the rank of an element, you add up a bunch of subtree counts
+    - Additionally, store the current weight of each subtree in another array with the same indices
+    - To insert a value, just find its index, add its weight to the weight of the subtree at that
+      index and propagate
+    - To get the rank of an element, you add up a bunch of subtree weights
     """
 
     def __init__(self, values):
@@ -25,7 +25,7 @@ class _BTree:
             List of sorted (ascending), unique values that will be inserted.
         """
         self._tree = self._treeify(values)
-        self._counts = np.zeros_like(self._tree, dtype=int)
+        self._counts = np.zeros_like(self._tree, dtype=float)
 
     @staticmethod
     def _treeify(values):
@@ -64,13 +64,13 @@ class _BTree:
             values_len = int(values_len / 2)
         return tree
 
-    def insert(self, value):
-        """Insert an occurrence of `value` into the btree."""
+    def insert(self, value, count=1.0):
+        """Insert `count` occurrences of `value` into the btree."""
         i = 0
         n = len(self._tree)
         while i < n:
             cur = self._tree[i]
-            self._counts[i] += 1
+            self._counts[i] += count
             if value < cur:
                 i = 2 * i + 1
             elif value > cur:
@@ -80,6 +80,11 @@ class _BTree:
         raise ValueError("Value %s not contained in tree." "Also, the counts are now messed up." % value)
 
     def __len__(self):
+        return int(self._counts[0])
+
+    @property
+    def total_weight(self):
+        """The sum of the weights of all inserted values."""
         return self._counts[0]
 
     def rank(self, value):

@@ -2262,6 +2262,36 @@ class TestAFTFitters:
     def models(self):
         return [WeibullAFTFitter(), LogNormalAFTFitter(), LogLogisticAFTFitter()]
 
+    def test_weighted_concordance_index_equals_replicated_rows(self, models, rossi):
+        rossi = rossi.copy()
+        rossi["weights"] = np.random.randint(1, 5, rossi.shape[0])
+        replicated_rossi = (
+            rossi.loc[rossi.index.repeat(rossi["weights"])].drop(columns=["weights"]).reset_index(drop=True)
+        )
+
+        for model in models:
+            model.fit(rossi, "week", "arrest", weights_col="weights")
+            c_index_weighted = model.concordance_index_
+            weighted_score = model.score(rossi, scoring_method="concordance_index")
+
+            model.fit(replicated_rossi, "week", "arrest")
+            c_index_replicated = model.concordance_index_
+
+            npt.assert_allclose(c_index_weighted, c_index_replicated, rtol=1e-3)
+            npt.assert_allclose(weighted_score, c_index_weighted)
+
+    def test_weighted_concordance_index_invariant_to_weight_scaling(self, models, rossi):
+        rossi = rossi.copy()
+        rossi["weights"] = np.random.randint(1, 5, rossi.shape[0])
+        rossi["scaled_weights"] = 137.5 * rossi["weights"]
+
+        for model in models:
+            model.fit(rossi, "week", "arrest", weights_col="weights")
+            c_index = model.concordance_index_
+
+            model.fit(rossi, "week", "arrest", weights_col="scaled_weights")
+            npt.assert_allclose(model.concordance_index_, c_index)
+
     def test_predict_median_takes_dataframe_with_bools(self):
 
         df = pd.DataFrame(
@@ -3481,6 +3511,60 @@ class TestCoxPHFitter:
 
         assert c_index_with_strata != c_index_no_strata
         npt.assert_allclose(c_index_with_strata, 0.6124492)
+
+    def test_weighted_concordance_index_equals_replicated_rows(self, cph, rossi):
+        rossi = rossi.copy()
+        rossi["weights"] = np.random.randint(1, 5, rossi.shape[0])
+        replicated_rossi = (
+            rossi.loc[rossi.index.repeat(rossi["weights"])].drop(columns=["weights"]).reset_index(drop=True)
+        )
+
+        cph.fit(rossi, "week", "arrest", weights_col="weights")
+        c_index_weighted = cph.concordance_index_
+
+        cph.fit(replicated_rossi, "week", "arrest")
+        c_index_replicated = cph.concordance_index_
+
+        npt.assert_allclose(c_index_weighted, c_index_replicated, rtol=1e-3)
+
+    def test_weighted_concordance_index_invariant_to_weight_scaling(self, cph, rossi):
+        rossi = rossi.copy()
+        rossi["weights"] = np.random.randint(1, 5, rossi.shape[0])
+        rossi["scaled_weights"] = 137.5 * rossi["weights"]
+
+        cph.fit(rossi, "week", "arrest", weights_col="weights")
+        c_index = cph.concordance_index_
+
+        cph.fit(rossi, "week", "arrest", weights_col="scaled_weights")
+        npt.assert_allclose(cph.concordance_index_, c_index)
+
+    def test_weighted_concordance_index_with_strata_equals_replicated_rows(self, cph, rossi):
+        rossi = rossi.copy()
+        rossi["weights"] = np.random.randint(1, 5, rossi.shape[0])
+        replicated_rossi = (
+            rossi.loc[rossi.index.repeat(rossi["weights"])].drop(columns=["weights"]).reset_index(drop=True)
+        )
+
+        cph.fit(rossi, "week", "arrest", strata=["wexp"], weights_col="weights")
+        c_index_weighted = cph.concordance_index_
+
+        cph.fit(replicated_rossi, "week", "arrest", strata=["wexp"])
+        c_index_replicated = cph.concordance_index_
+
+        npt.assert_allclose(c_index_weighted, c_index_replicated, rtol=1e-3)
+
+    def test_score_concordance_index_uses_weights(self, cph, rossi):
+        rossi = rossi.copy()
+        rossi["weights"] = np.random.randint(1, 5, rossi.shape[0])
+        replicated_rossi = rossi.loc[rossi.index.repeat(rossi["weights"])].reset_index(drop=True)
+        replicated_rossi["weights"] = 1
+
+        cph.fit(rossi, "week", "arrest", weights_col="weights")
+        weighted_score = cph.score(rossi, scoring_method="concordance_index")
+        replicated_score = cph.score(replicated_rossi, scoring_method="concordance_index")
+
+        npt.assert_allclose(weighted_score, replicated_score, rtol=1e-3)
+        npt.assert_allclose(weighted_score, cph.concordance_index_)
 
     def test_check_assumptions(self, cph, rossi):
         # TODO make this test better
@@ -4982,6 +5066,25 @@ class TestAalenAdditiveFitter:
         aaf.fit(rossi, event_col="arrest", duration_col="week")
         assert_series_equal(aaf.predict_median(rossi[natural_order]), aaf.predict_median(rossi[misorder]))
         assert_series_equal(aaf.predict_median(rossi[natural_order]), aaf.predict_median(rossi[deleted_order]))
+
+    def test_weighted_concordance_index_equals_replicated_rows(self, rossi):
+        rossi = rossi.copy()
+        rossi["weights"] = np.random.randint(1, 5, rossi.shape[0])
+        replicated_rossi = (
+            rossi.loc[rossi.index.repeat(rossi["weights"])].drop(columns=["weights"]).reset_index(drop=True)
+        )
+
+        aaf = AalenAdditiveFitter()
+        aaf.fit(rossi, event_col="arrest", duration_col="week", weights_col="weights")
+        c_index_weighted = aaf.concordance_index_
+        weighted_score = aaf.score(rossi, scoring_method="concordance_index")
+
+        aaf.fit(replicated_rossi, event_col="arrest", duration_col="week")
+        c_index_replicated = aaf.concordance_index_
+        replicated_score = aaf.score(replicated_rossi, scoring_method="concordance_index")
+
+        npt.assert_allclose(c_index_weighted, c_index_replicated, rtol=1e-3)
+        npt.assert_allclose(weighted_score, replicated_score, rtol=1e-3)
 
     def test_large_dimensions_for_recursion_error(self):
         n = 500
